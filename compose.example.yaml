@@ -1,0 +1,42 @@
+# grimmory-pair, the pairing service for the grimmory-pair KOReader plugin.
+#
+# Add this service to the compose project that runs Grimmory, so it reaches Grimmory on the project's
+# internal network. Replace the three addresses, then:  docker compose up -d grimmory-pair
+# Check:  curl http://<nas-address>:30383/healthz   ->  ok
+#
+# No build: the stock Python image runs the single standard-library script, mounted read-only. The
+# service stores nothing and holds no secrets (admins sign in on its page with their own Grimmory
+# account), so it gets no volume of its own, a read-only root filesystem and no capabilities.
+services:
+  grimmory-pair:
+    image: python:3.13-alpine
+    container_name: grimmory-pair
+    user: "1000:1000"                       # any unprivileged user that can read the script
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges=true"]
+    command: ["python3", "-I", "/app/grimmory_pair.py"]
+    environment:
+      GRIMMORY_URL: "http://grimmory:6060"            # how this service reaches Grimmory
+      DEVICE_SERVER_URL: "http://<nas-address>:<grimmory-port>"  # Grimmory, as the e-readers reach it
+      PAIR_PUBLIC_URL: "http://<nas-address>:30383"   # this service, as the e-readers and your phone reach it
+      LISTEN_PORT: "8080"
+      # Optional, in seconds: CODE_TTL (600), POLL_INTERVAL (5), SESSION_TTL (900),
+      # APPROVAL_GRACE (300), REDELIVER_WINDOW (120)
+    volumes:
+      - ./grimmory_pair.py:/app/grimmory_pair.py:ro
+    ports:
+      # Home network only. Stop the container when nothing is being paired, if you like.
+      - "30383:8080"
+    depends_on:
+      - grimmory
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz', timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    restart: unless-stopped

@@ -1,0 +1,5 @@
+# Build output (tools/release.py) and caches
+dist/
+__pycache__/
+*.pyc
+.DS_Store

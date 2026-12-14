@@ -3,6 +3,9 @@
 
     python3 tools/release.py            build dist/, rewrite manifest.json and zenpm/versions.json
     python3 tools/release.py --check    change nothing; fail if those files don't match the plugin
+    python3 tools/release.py --check --live
+                                        also download what ZenPM would: the release ZIP and the published
+                                        manifest.json and versions.json must be exactly what is here
 
 The version is the one in grimmory-pair.koplugin/_meta.lua; the release tag is "v" + that version.
 The ZIP is built without compression and with fixed timestamps, so the same plugin files give the same
@@ -25,6 +28,9 @@ import json
 import pathlib
 import re
 import sys
+import time
+import urllib.error
+import urllib.request
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -102,6 +108,43 @@ def manifest(meta: dict, owner: str, repo: str, source: str, data: bytes, publis
     }
 
 
+def fetch(url: str) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "grimmory-pair-release-check"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return response.read()
+
+
+def live_problems(committed: dict, releases: dict, data: bytes, wait: int) -> list[str]:
+    """What ZenPM would get right now, compared with what is committed and built here. The release ZIP is
+    there as soon as the release exists; the published copies of the two JSON files follow a push by a
+    minute or two (GitHub Pages), so those are retried until `wait` seconds have passed."""
+    package = committed["packages"][0]
+    problems = []
+    asset_url = package["assets"][0]["url"]
+    try:
+        published = fetch(asset_url)
+        if published != data:
+            problems.append(f"{asset_url} is not the ZIP built from this commit "
+                            f"(published sha256 {hashlib.sha256(published).hexdigest()[:16]}…, {len(published)} bytes)")
+    except (urllib.error.URLError, OSError) as e:
+        problems.append(f"{asset_url}: {e}")
+
+    base = committed["repo"]["url"].rstrip("/") + "/"
+    wanted = {"manifest.json": committed, package["versions_url"]: releases}
+    deadline = time.monotonic() + wait
+    while True:
+        stale = []
+        for name, expected in wanted.items():
+            try:
+                if json.loads(fetch(base + name)) != expected:
+                    stale.append(f"{base}{name} differs from the committed {name}")
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                stale.append(f"{base}{name}: {e}")
+        if not stale or time.monotonic() >= deadline:
+            return problems + stale
+        time.sleep(15)
+
+
 def load(path: pathlib.Path, default):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
 
@@ -117,7 +160,12 @@ def main() -> int:
     parser.add_argument("--repo", default=PLUGIN, help="repository name (must contain 'koplugin' for ZenPM's catalog)")
     parser.add_argument("--check", action="store_true", help="verify the committed files instead of writing them")
     parser.add_argument("--tag", help="with --check: the tag being released; must be 'v' + the plugin's version")
+    parser.add_argument("--live", action="store_true", help="with --check: also compare with what is published")
+    parser.add_argument("--wait", type=int, default=300, metavar="SECONDS",
+                        help="with --live: how long to wait for the published JSON files to catch up (default 300)")
     args = parser.parse_args()
+    if (args.tag or args.live) and not args.check:
+        parser.error("--tag and --live go with --check")
 
     meta = plugin_meta()
     tag = "v" + meta["version"]
@@ -142,15 +190,19 @@ def main() -> int:
             problems.append("manifest.json doesn't match the plugin: run tools/release.py and commit")
         if entry not in old_releases:
             problems.append(f"zenpm/versions.json has no matching entry for {tag}: run tools/release.py and commit")
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        named = set(re.findall(r"github\.com/([A-Za-z0-9-]+)/" + re.escape(args.repo), readme))
-        named |= set(re.findall(r"https://([A-Za-z0-9-]+)\.github\.io/" + re.escape(args.repo), readme))
-        if named != {args.owner}:
-            problems.append(f"README.md links to {sorted(named)} but the repository owner is {args.owner}")
+        for page in ("README.md", "index.html"):
+            text = (ROOT / page).read_text(encoding="utf-8")
+            named = set(re.findall(r"github\.com/([A-Za-z0-9-]+)/" + re.escape(args.repo), text))
+            named |= set(re.findall(r"https://([A-Za-z0-9-]+)\.github\.io/" + re.escape(args.repo), text))
+            if named != {args.owner}:
+                problems.append(f"{page} links to {sorted(named)} but the repository owner is {args.owner}")
+        if args.live and not problems:
+            problems = live_problems(old_manifest, load(VERSIONS, {}), data, args.wait)
         for problem in problems:
             print("FAIL:", problem, file=sys.stderr)
         if not problems:
-            print(f"ok: {tag}, {ASSET} {len(data)} bytes, {entry['assets'][0]['digest']}")
+            print(f"ok: {tag}, {ASSET} {len(data)} bytes, {entry['assets'][0]['digest']}"
+                  + (" (published copies match)" if args.live else ""))
         return 1 if problems else 0
 
     # A release keeps its publication time when it is rebuilt unchanged.

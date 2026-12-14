@@ -1,5 +1,7 @@
 # Pair with Grimmory
 
+[![CI](https://github.com/bdurrow/grimmory-pair.koplugin/actions/workflows/ci.yml/badge.svg)](https://github.com/bdurrow/grimmory-pair.koplugin/actions/workflows/ci.yml)
+
 Set up KOReader on an e-reader for a [Grimmory](https://github.com/grimmory-tools/grimmory) server without
 typing any login on the device. It works like pairing a TV (the OAuth 2.0 *device authorization grant*,
 RFC 8628):
@@ -29,6 +31,8 @@ that exist only on that device.
 | Example container definition | `compose.example.yaml` | |
 | Tests | `test_grimmory_pair.py`, `test_plugin.lua` | anywhere |
 | ZenPM source | `manifest.json`, `zenpm/versions.json`, built by `tools/release.py` | |
+| Tests and releases on GitHub | `.github/workflows/ci.yml`, `.github/workflows/release.yml` | GitHub Actions |
+| Landing page of the ZenPM source | `index.html` | GitHub Pages |
 | Licence | `LICENSE` (AGPL-3.0) | |
 
 ## What a pairing sets up
@@ -127,13 +131,24 @@ Young, and used by one household.
 ```sh
 python3 -m unittest test_grimmory_pair    # the service
 lua test_plugin.lua                       # the plugin; any Lua 5.1 to 5.4 or LuaJIT, no KOReader needed
+python3 tools/release.py --check          # the ZenPM files and the README describe this commit's plugin
 ```
 
-Releasing: change `version` in `grimmory-pair.koplugin/_meta.lua`, run `python3 tools/release.py` (it
-builds `dist/grimmory-pair.koplugin.zip` and rewrites `manifest.json` and `zenpm/versions.json`), commit,
-tag `v<version>` and push the branch and the tag. The release workflow (`tools/release-workflow.yml`, to be
-installed as `.github/workflows/release.yml`) runs the tests, checks that the committed ZenPM files describe
-exactly the ZIP built from the tag, and attaches the ZIP to the release.
+Every push to `main` and every pull request runs the **CI** workflow: the service tests on Python 3.10 and
+on the newest stable Python, the plugin tests on LuaJIT (what KOReader runs), Lua 5.1 and Lua 5.4, the
+release check above, and a start of the service in the container that `compose.example.yaml` describes.
+
+Releasing:
+
+1. Change `version` in `grimmory-pair.koplugin/_meta.lua`.
+2. Run `python3 tools/release.py`. It builds `dist/grimmory-pair.koplugin.zip`, which is the same bytes on
+   any machine, and rewrites `manifest.json` and `zenpm/versions.json`.
+3. Commit, then `git tag v<version>` and `git push origin main v<version>`.
+
+The **Release** workflow does the rest: it runs CI, checks that the tag, the plugin's version and the
+committed ZenPM files agree, attaches the ZIP to the GitHub release, and then downloads what ZenPM would
+download to confirm it is what was built. Started by hand from the Actions page, it publishes nothing and
+only rehearses those checks.
 
 ## Licence
 

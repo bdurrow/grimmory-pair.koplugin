@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pair with Grimmory: ZenPM source</title>
+<meta name="description" content="ZenPM source for Pair with Grimmory, a KOReader plugin that sets up an e-reader for a Grimmory server by entering a code on your phone.">
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #5c5f66; --bg: #fbfaf7; --line: #d9d6ce; --box: #f1efe9; --link: #0b5cad; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg: #ecebe7; --muted: #a3a6ad; --bg: #17181a; --line: #34363b; --box: #212327; --link: #8ab8f0; }
+  }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 38rem; margin: 0 auto; padding: 3rem 1.25rem 4rem; }
+  h1 { font-size: 1.7rem; line-height: 1.2; margin: 0 0 .4rem; }
+  h2 { font-size: 1rem; margin: 2.2rem 0 .5rem; }
+  p { margin: .6rem 0; }
+  .lead { color: var(--muted); margin-top: 0; }
+  a { color: var(--link); }
+  code, .address { font: .95rem ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  .address { display: block; background: var(--box); border: 1px solid var(--line); border-radius: 6px;
+             padding: .7rem .85rem; overflow-wrap: anywhere; user-select: all; }
+  .note { border-left: 3px solid var(--line); padding: .1rem 0 .1rem .9rem; color: var(--muted); }
+  ul { padding-left: 1.2rem; margin: .5rem 0; }
+  li { margin: .25rem 0; }
+  footer { margin-top: 2.6rem; padding-top: 1rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .9rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Pair with Grimmory</h1>
+  <p class="lead">A KOReader plugin: set up an e-reader for a Grimmory server by entering a code on your phone.
+    <span id="version"></span></p>
+
+  <h2>Install with ZenPM</h2>
+  <p>This address is a ZenPM source. In ZenPM, open <b>Sources</b>, add it, then install <b>Pair with Grimmory</b>.</p>
+  <span class="address" id="address">https://bdurrow.github.io/grimmory-pair.koplugin/</span>
+
+  <p class="note">The plugin needs the pairing service from the same repository, and a Grimmory that has the
+    admin device-login endpoints. Stock Grimmory does not have them yet; the
+    <a href="https://github.com/bdurrow/grimmory-pair.koplugin#readme">README</a> says what to run.</p>
+
+  <h2>Everything else</h2>
+  <ul>
+    <li><a href="https://github.com/bdurrow/grimmory-pair.koplugin#readme">What it does, how to install it, security notes</a></li>
+    <li><a href="https://github.com/bdurrow/grimmory-pair.koplugin/releases">Releases</a>, for installing by hand</li>
+    <li><a href="https://github.com/bdurrow/grimmory-pair.koplugin">Source code</a> (AGPL-3.0)</li>
+  </ul>
+
+  <footer>Files ZenPM reads here: <a href="manifest.json">manifest.json</a>,
+    <a href="zenpm/versions.json">zenpm/versions.json</a>, <a href="README.md">README.md</a>.</footer>
+</main>
+<script>
+  // Show the address this page is actually served from, and the version the manifest offers.
+  var here = location.href.replace(/index\.html$/, "").replace(/[?#].*$/, "");
+  if (/^https:/.test(here)) document.getElementById("address").textContent = here;
+  fetch("manifest.json").then(function (r) { return r.json(); }).then(function (m) {
+    var p = m.packages && m.packages[0];
+    if (p && p.version) document.getElementById("version").textContent = "Current version: " + p.version + ".";
+  }).catch(function () {});
+</script>
+</body>
+</html>

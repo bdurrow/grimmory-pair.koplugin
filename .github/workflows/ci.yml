@@ -1,0 +1,99 @@
+# Tests for every push to main and every pull request. release.yml also calls this before it publishes.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  service:
+    name: Service (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.x"]        # the oldest version the README promises, and the newest stable
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests
+        run: python -m unittest -v test_grimmory_pair
+
+  plugin:
+    name: Plugin (${{ matrix.lua }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        lua: [luajit, lua5.1, lua5.4]  # KOReader runs LuaJIT; the others keep the README's promise honest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install ${{ matrix.lua }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ${{ matrix.lua }}
+      - name: Every Lua file parses
+        run: |
+          for f in grimmory-pair.koplugin/*.lua test_plugin.lua; do
+            ${{ matrix.lua }} -e "assert(loadfile('$f'))" && echo "parses: $f"
+          done
+      - name: Headless tests
+        run: ${{ matrix.lua }} test_plugin.lua
+
+  package:
+    name: Release ZIP and ZenPM files
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: manifest.json, zenpm/versions.json and the README describe this commit's plugin
+        run: python3 tools/release.py --check
+      - name: Keep the ZIP that was built
+        uses: actions/upload-artifact@v7
+        with:
+          name: grimmory-pair.koplugin
+          path: dist/grimmory-pair.koplugin.zip
+          if-no-files-found: error
+
+  container:
+    name: Service in the documented container
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start it the way compose.example.yaml does
+        run: |
+          image=$(awk '$1 == "image:" { print $2; exit }' compose.example.yaml)
+          echo "image from compose.example.yaml: $image"
+          docker run -d --name pair --read-only --cap-drop ALL --security-opt no-new-privileges=true \
+            --user 1000:1000 --memory 64m \
+            -e GRIMMORY_URL=http://127.0.0.1:9 \
+            -e DEVICE_SERVER_URL=http://grimmory.test:6060 \
+            -e PAIR_PUBLIC_URL=http://pair.test:30383 \
+            -e LISTEN_PORT=8080 \
+            -v "$PWD/grimmory_pair.py:/app/grimmory_pair.py:ro" \
+            -p 127.0.0.1:8080:8080 "$image" python3 -I /app/grimmory_pair.py
+      - name: It answers, and hands a device a code
+        run: |
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1 && break
+            sleep 1
+          done
+          test "$(curl -fsS http://127.0.0.1:8080/healthz)" = ok
+          curl -fsS -X POST -H 'Content-Type: application/json' -d '{"device_name":"CI"}' \
+            http://127.0.0.1:8080/pair/device > start.json
+          python3 - <<'PY'
+          import json, re
+          start = json.load(open("start.json"))
+          assert re.fullmatch(r"[B-DF-HJ-NP-TV-XZ]{4}-[B-DF-HJ-NP-TV-XZ]{4}", start["user_code"]), start
+          assert start["verification_uri"] == "http://pair.test:30383/pair", start
+          print("code issued; verification address:", start["verification_uri"])
+          PY
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/pair)" = 200
+      - name: Container log
+        if: always()
+        run: docker logs pair

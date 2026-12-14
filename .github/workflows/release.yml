@@ -1,0 +1,53 @@
+# Publishes a release when a version tag is pushed.
+#
+#   1. change `version` in grimmory-pair.koplugin/_meta.lua
+#   2. python3 tools/release.py        (rewrites manifest.json and zenpm/versions.json)
+#   3. commit, then: git tag v<version> && git push origin main v<version>
+#
+# This workflow then runs all of CI, checks that the tag, the plugin's version and the committed ZenPM
+# files agree, attaches the ZIP to the GitHub release, and finally downloads what ZenPM would download
+# (the release ZIP, and manifest.json and versions.json from the published site) to prove it is what was
+# built. Run by hand (Actions -> Release -> Run workflow) it publishes nothing: a rehearsal against the
+# current version.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: ${{ github.ref_type == 'tag' && 'Publish' || 'Rehearse (nothing is published)' }}
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag, plugin version and committed ZenPM files agree
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            python3 tools/release.py --check --tag "$GITHUB_REF_NAME"
+          else
+            python3 tools/release.py --check
+          fi
+      - name: Attach the ZIP to the release
+        if: github.ref_type == 'tag'
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/grimmory-pair.koplugin.zip --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/grimmory-pair.koplugin.zip --verify-tag --generate-notes \
+              --title "Pair with Grimmory ${GITHUB_REF_NAME#v}"
+          fi
+      - name: What ZenPM downloads is what was built
+        run: python3 tools/release.py --check --live

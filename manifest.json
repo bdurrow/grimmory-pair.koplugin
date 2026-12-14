@@ -9,7 +9,7 @@
     {
       "id": "grimmory-pair",
       "name": "Pair with Grimmory",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "description": "Set up progress sync, the OPDS catalog and Library Sync for a Grimmory server by entering a code on another device.",
       "author": "bdurrow",
       "category": "utility",
@@ -17,20 +17,20 @@
         "koreader"
       ],
       "dependencies": [],
-      "size": "54645",
+      "size": "58401",
       "source": "https://github.com/bdurrow/grimmory-pair.koplugin",
       "source_type": "release",
       "source_asset": "grimmory-pair.koplugin.zip",
       "plugin_module": "grimmory-pair",
-      "published_at": "2026-12-13T19:16:58Z",
+      "published_at": "2026-12-14T18:54:10Z",
       "readme_url": "README.md",
       "versions_url": "zenpm/versions.json",
       "assets": [
         {
           "arch": "any",
           "asset": "grimmory-pair.koplugin.zip",
-          "size": "54645",
-          "url": "https://github.com/bdurrow/grimmory-pair.koplugin/releases/download/v0.3.0/grimmory-pair.koplugin.zip"
+          "size": "58401",
+          "url": "https://github.com/bdurrow/grimmory-pair.koplugin/releases/download/v0.4.0/grimmory-pair.koplugin.zip"
         }
       ]
     }

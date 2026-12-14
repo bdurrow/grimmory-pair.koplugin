@@ -1,6 +1,18 @@
 {
   "releases": [
     {
+      "tag_name": "v0.4.0",
+      "name": "Pair with Grimmory 0.4.0",
+      "assets": [
+        {
+          "name": "grimmory-pair.koplugin.zip",
+          "url": "https://github.com/bdurrow/grimmory-pair.koplugin/releases/download/v0.4.0/grimmory-pair.koplugin.zip",
+          "size": 58401,
+          "digest": "sha256:ff68edeea70326c0cfb042f5ecc1d908666be2ba913ddaf9965537d6dde76531"
+        }
+      ]
+    },
+    {
       "tag_name": "v0.3.0",
       "name": "Pair with Grimmory 0.3.0",
       "assets": [

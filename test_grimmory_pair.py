@@ -20,6 +20,9 @@ logging.getLogger("grimmory-pair").addHandler(logging.NullHandler())  # keep exp
 
 ADMIN = ("admin", "lab-admin-pass-1")
 KID_ID = 5
+READER = ("reader", "lab-reader-pass-1")   # not an admin; has the OPDS and KOReader sync permissions
+READER_ID = 9
+PLAIN = ("plain", "lab-plain-pass-1")      # not an admin; no device permissions
 
 OPDS_MAGIC = b"""<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom">
 <entry><title>kidtest</title><link rel="subsection" href="/api/v1/opds/catalog?magicShelfId=3"
@@ -36,6 +39,9 @@ class FakeGrimmory:
         self.opds_logins, self.koreader, self.registered, self.restrictions_added = [], {}, [], []
         self.deleted_users, self.deleted_opds = [], []
         self.koreader_sets = 0
+        self.own_opds, self.own_koreader, self.own_sync_enabled = [], {}, {}  # the self-service endpoints
+        self.own_deleted = []
+        self.admin_calls_by_others = []  # admin routes called with a non-admin token (pairing must not)
         self.fail_on = set()  # "koreader", "restrictions", "users": answer 500 there
         self.users = [
             {"id": 1, "username": "admin", "name": "Admin", "permissions": {"admin": True}, "assignedLibraries": [{"id": 1}]},
@@ -45,7 +51,10 @@ class FakeGrimmory:
             {"id": 7, "username": "plain", "name": "Plain", "permissions": {"admin": False}},
             {"id": 8, "username": "opdsonly", "name": "Opds Only",
              "permissions": {"admin": False, "canAccessOpds": True, "canSyncKoReader": False}},
+            {"id": READER_ID, "username": "reader", "name": "Rea Der", "assignedLibraries": [{"id": 1}],
+             "permissions": {"admin": False, "canAccessOpds": True, "canSyncKoReader": True}},
         ]
+        self.tokens = {"tok-admin": 1, "tok-plain": 7, "tok-reader": READER_ID}
         fake = self
 
         class H(BaseHTTPRequestHandler):
@@ -68,15 +77,34 @@ class FakeGrimmory:
                 n = int(self.headers.get("Content-Length") or 0)
                 return json.loads(self.rfile.read(n)) if n else None
 
+            def _me(self):
+                uid = fake.tokens.get(self._token())
+                return next((u for u in fake.users if u["id"] == uid), None)
+
+            @staticmethod
+            def _may(user, permission):  # as Grimmory's @PreAuthorize: the permission, or admin
+                perms = user.get("permissions") or {}
+                return bool(perms.get("admin") or perms.get(permission))
+
             def do_POST(self):
                 p, body = self.path, self._body()
                 if p == "/api/v1/auth/login":
                     if (body["username"], body["password"]) == ADMIN:
                         return self._reply(200, {"accessToken": "tok-admin"})
-                    if (body["username"], body["password"]) == ("plain", "lab-plain-pass-1"):
+                    if (body["username"], body["password"]) == PLAIN:
                         return self._reply(200, {"accessToken": "tok-plain"})
+                    if (body["username"], body["password"]) == READER:
+                        return self._reply(200, {"accessToken": "tok-reader"})
                     return self._reply(401, {"message": "bad"})
+                if p == "/api/v2/opds-users":
+                    me = self._me()
+                    if me is None or not self._may(me, "canAccessOpds"):
+                        return self._reply(403)
+                    fake.own_opds.append({"id": 500 + len(fake.own_opds), "userId": me["id"],
+                                          "username": body["username"], "password": body["password"]})
+                    return self._reply(200, {k: v for k, v in fake.own_opds[-1].items() if k != "password"})
                 if self._token() != "tok-admin":
+                    fake.admin_calls_by_others.append(("POST", p))
                     return self._reply(403)
                 m = re.match(r"/api/v1/users/(\d+)/device-logins/opds$", p)
                 if m:
@@ -95,9 +123,29 @@ class FakeGrimmory:
                     return self._reply(200, body)
                 self._reply(404)
 
+            def do_PATCH(self):
+                me = self._me()
+                if self.path == "/api/v1/koreader-users/me/sync?enabled=true" and me and self._may(me, "canSyncKoReader"):
+                    if me["id"] not in fake.own_koreader:
+                        return self._reply(404)
+                    fake.own_sync_enabled[me["id"]] = True
+                    return self._reply(204)
+                self._reply(403 if me else 401)
+
             def do_PUT(self):
                 p, body = self.path, self._body()
+                if p == "/api/v1/koreader-users/me":
+                    me = self._me()
+                    if me is None or not self._may(me, "canSyncKoReader"):
+                        return self._reply(403)
+                    if "koreader" in fake.fail_on:
+                        return self._reply(500, {"message": "boom"})
+                    fake.own_koreader[me["id"]] = body
+                    fake.own_sync_enabled[me["id"]] = False  # a new KOReader login starts with sync off
+                    return self._reply(200, {"id": 1, "username": body["username"], "syncEnabled": False})
                 m = re.match(r"/api/v1/users/(\d+)/device-logins/koreader$", p)
+                if m and self._token() != "tok-admin":
+                    fake.admin_calls_by_others.append(("PUT", p))
                 if m and self._token() == "tok-admin":
                     if "koreader" in fake.fail_on:
                         return self._reply(500, {"message": "boom"})
@@ -107,7 +155,17 @@ class FakeGrimmory:
                 self._reply(404)
 
             def do_DELETE(self):
+                m = re.match(r"/api/v2/opds-users/(\d+)$", self.path)
+                if m:
+                    me = self._me()
+                    login = next((o for o in fake.own_opds if o["id"] == int(m[1])), None)
+                    if me is None or login is None or login["userId"] != me["id"]:
+                        return self._reply(403)
+                    fake.own_opds.remove(login)
+                    fake.own_deleted.append(login["id"])
+                    return self._reply(204)
                 if self._token() != "tok-admin":
+                    fake.admin_calls_by_others.append(("DELETE", self.path))
                     return self._reply(403)
                 m = re.match(r"/api/v1/users/(\d+)$", self.path)
                 if m:
@@ -133,12 +191,16 @@ class FakeGrimmory:
                     return self._reply(200, raw=b'<feed xmlns="http://www.w3.org/2005/Atom"/>')
                 tok = self._token()
                 if p == "/api/v1/users/me":
-                    if tok == "tok-admin":
-                        return self._reply(200, fake.users[0])
-                    if tok == "tok-plain":
-                        return self._reply(200, fake.users[3])
-                    return self._reply(401)
+                    me = self._me()
+                    return self._reply(200, me) if me else self._reply(401)
+                if p == "/api/v2/opds-users":
+                    me = self._me()
+                    if me is None or not self._may(me, "canAccessOpds"):
+                        return self._reply(403)
+                    return self._reply(200, [{k: v for k, v in o.items() if k != "password"}
+                                             for o in fake.own_opds if o["userId"] == me["id"]])
                 if tok != "tok-admin":
+                    fake.admin_calls_by_others.append(("GET", p))
                     return self._reply(403)
                 if p == "/api/v1/users":
                     if "users" in fake.fail_on:
@@ -267,12 +329,13 @@ class PairingTest(unittest.TestCase):
     def test_unknown_device_code_is_expired(self):
         self.assertEqual(self.poll("not-a-code"), (400, {"error": "expired_token"}))
 
-    def test_non_admin_and_wrong_password_cannot_sign_in(self):
+    def test_wrong_password_cannot_sign_in(self):
         status, _ = self.sign_in(("admin", "wrong"))
         self.assertEqual(status, 401)
-        status, _ = self.sign_in(("plain", "lab-plain-pass-1"))
-        self.assertEqual(status, 401)
         self.assertIsNone(self.phone.cookie)
+        status, _ = self.sign_in(READER)  # any Grimmory user can sign in
+        self.assertEqual(status, 303)
+        self.assertIsNotNone(self.phone.cookie)
 
     def test_full_pairing_delivers_settings_once(self):
         start = self.start()
@@ -325,7 +388,7 @@ class PairingTest(unittest.TestCase):
         self.sign_in()
         (status, _, body), form = self.approve(start, library_sync=True, metadata_account=True)
         self.assertEqual(status, 200, body)
-        self.phone.request("POST", "/pair/finish", form={"csrf": form["csrf"], "p": form["p"], "feed": ""})
+        self.phone.request("POST", "/pair/finish", form={"csrf": form["csrf"], "p": form["p"], "feed": gp.ALL_BOOKS})
         bundle = self.poll(start["device_code"])[1]
         reg = self.fake.registered[0]
         self.assertTrue(reg["username"].startswith("kidtest-meta-kindle-voyage-"))
@@ -343,7 +406,7 @@ class PairingTest(unittest.TestCase):
             start = self.start()
             (status, _, body), form = self.approve(start, opds=True, library_sync=True, metadata_account=True)
             self.assertEqual(status, 200, body)
-            self.phone.request("POST", "/pair/finish", form={"csrf": form["csrf"], "p": form["p"], "feed": ""})
+            self.phone.request("POST", "/pair/finish", form={"csrf": form["csrf"], "p": form["p"], "feed": gp.ALL_BOOKS})
             return self.poll(start["device_code"])[1]
 
         self.sign_in()
@@ -423,7 +486,7 @@ class PairingTest(unittest.TestCase):
 
     # ── nothing half done: checks first, undo on failure, sync login replaced last ──
 
-    def finish(self, form, feed=""):
+    def finish(self, form, feed=gp.ALL_BOOKS):
         return self.phone.request("POST", "/pair/finish", form={"csrf": form["csrf"], "p": form["p"], "feed": feed})
 
     def test_permissions_are_checked_before_anything_is_created(self):
@@ -588,6 +651,145 @@ class PairingTest(unittest.TestCase):
         handler.store.start = boom
         status, _, body = self.kindle.request("POST", "/pair/device", json_body={"device_name": "Kindle"})
         self.assertEqual((status, json.loads(body)), (500, {"error": "server_error"}))
+
+    # ── a reader pairs their own Kindle ──
+
+    def test_reader_pairs_their_own_kindle_through_their_own_endpoints(self):
+        start = self.start()
+        self.assertEqual(self.sign_in(READER)[0], 303)
+        csrf = self.phone.csrf(self.phone.request("GET", "/pair")[2])
+        location = self.phone.request("POST", "/pair/code", form={"csrf": csrf, "user_code": start["user_code"]})[1]["Location"]
+        page = self.phone.request("GET", location)[2]
+        self.assertNotIn("<select", page)             # no reader picker
+        self.assertIn("For you", page)
+        self.assertIn("only a Grimmory admin can create one", page)
+        self.assertNotIn('name="metadata_account"', page)
+        # A forged form (another reader, a metadata account) changes nothing: the reader is paired as themselves.
+        form = {"csrf": csrf, "p": location.split("p=")[1], "user_id": str(KID_ID),
+                "kosync": "on", "opds": "on", "library_sync": "on", "metadata_account": "on"}
+        status, _, body = self.phone.request("POST", "/pair/approve", form=form)
+        self.assertEqual(status, 200, body)
+        self.assertIn("Logins created for <b>Rea Der</b>", body)
+        self.assertEqual(self.fake.registered, [])     # no metadata account
+        self.assertEqual(self.fake.opds_logins, [])    # nothing through the admin endpoints
+        self.assertEqual(len(self.fake.own_opds), 1)
+        self.assertEqual(self.fake.own_opds[0]["userId"], READER_ID)
+        self.assertTrue(self.fake.own_opds[0]["username"].startswith("reader-kindle-voyage-"))
+        self.assertIn("replaces your KOReader sync login", body)
+
+        status, _, body = self.finish(form, "/api/v1/opds/catalog?magicShelfId=3")
+        self.assertEqual(status, 200, body)
+        self.assertIn("Library Sync keeps: <b>[Magic] kidtest</b>", body)
+        self.assertIn("only a Grimmory admin can create one", body)
+        bundle = self.poll(start["device_code"])[1]
+        self.assertEqual(bundle["reader"]["username"], "reader")
+        ko = self.fake.own_koreader[READER_ID]
+        self.assertEqual(bundle["kosync"]["username"], "reader-kosync")
+        self.assertEqual(bundle["kosync"]["userkey"], hashlib.md5(ko["password"].encode()).hexdigest())
+        self.assertTrue(self.fake.own_sync_enabled[READER_ID], "sync switched on after the login was set")
+        self.assertEqual(self.fake.koreader, {})       # the kid's sync login untouched
+        ls = bundle["library_sync"]
+        self.assertEqual((ls["username"], ls["api_username"], ls["sync_author_images"]),
+                         (self.fake.own_opds[0]["username"], "", False))
+        self.assertEqual(bundle["notes"], [gp.NO_METADATA_NOTE])
+        self.assertEqual(self.fake.admin_calls_by_others, [])  # never tried an admin endpoint
+
+    def test_reader_pairing_again_replaces_their_earlier_login_for_this_kindle(self):
+        self.sign_in(READER)
+        self.fake.own_opds.append({"id": 400, "userId": READER_ID, "username": "reader-kindle-paperwh-ab12", "password": "x"})
+        names = []
+        for _ in range(2):
+            start = self.start()
+            (status, _, body), _ = self.approve(start, opds=True)
+            self.assertEqual(status, 200, body)
+            names.append(self.poll(start["device_code"])[1]["opds"]["username"])
+        self.assertEqual([o["username"] for o in self.fake.own_opds], ["reader-kindle-paperwh-ab12", names[1]])
+        self.assertEqual(self.fake.admin_calls_by_others, [])
+
+    def test_reader_without_permissions_sees_them_off_and_is_refused(self):
+        start = self.start()
+        self.sign_in(PLAIN)
+        csrf = self.phone.csrf(self.phone.request("GET", "/pair")[2])
+        location = self.phone.request("POST", "/pair/code", form={"csrf": csrf, "user_code": start["user_code"]})[1]["Location"]
+        page = self.phone.request("GET", location)[2]
+        self.assertIn('name="kosync" disabled', page)
+        self.assertIn('name="opds" disabled', page)
+        self.assertIn("needs the OPDS permission", page)
+        status, _, body = self.phone.request("POST", "/pair/approve", form={
+            "csrf": csrf, "p": location.split("p=")[1], "opds": "on"})
+        self.assertEqual(status, 400)
+        self.assertIn("OPDS permission", body)
+        self.assertEqual((self.fake.own_opds, self.fake.admin_calls_by_others), ([], []))
+
+    def test_reader_failed_send_takes_their_own_login_back(self):
+        start = self.start()
+        self.sign_in(READER)
+        self.fake.fail_on = {"koreader"}
+        (status, _, body), _ = self.approve(start, kosync=True, opds=True)
+        self.assertEqual(status, 502, body)
+        self.assertEqual((len(self.fake.own_deleted), self.fake.own_opds), (1, []))
+        self.assertEqual(self.fake.admin_calls_by_others, [])
+
+    def test_an_admin_pairing_for_themselves_uses_their_own_endpoints(self):
+        start = self.start()
+        self.sign_in()
+        (status, _, body), _ = self.approve(start, user_id=1, kosync=True, opds=True)
+        self.assertEqual(status, 200, body)
+        self.assertEqual((self.fake.opds_logins, self.fake.koreader), ([], {}))  # no admin endpoint
+        self.assertEqual([o["userId"] for o in self.fake.own_opds], [1])
+        self.assertTrue(self.fake.own_sync_enabled[1])
+
+    def test_only_whoever_created_the_logins_can_carry_on(self):
+        start = self.start()
+        self.sign_in()  # the admin drafts logins for the kid
+        (status, _, body), form = self.approve(start, kosync=True, library_sync=True)
+        self.assertEqual(status, 200, body)
+        other = Client(self.base)  # a reader who read the same code off the Kindle
+        other.request("POST", "/pair/login", form={"username": READER[0], "password": READER[1]})
+        csrf = other.csrf(other.request("GET", "/pair")[2])
+        status, hdrs, _ = other.request("POST", "/pair/code", form={"csrf": csrf, "user_code": start["user_code"]})
+        self.assertEqual(status, 303)
+        status, _, body = other.request("GET", hdrs["Location"])
+        self.assertEqual(status, 409)
+        self.assertNotIn("[Magic] kidtest", body)  # the kid's shelves aren't shown
+        theirs = {"csrf": csrf, "p": form["p"]}
+        for path, extra in (("/pair/approve", {"opds": "on"}), ("/pair/finish", {"feed": gp.ALL_BOOKS}), ("/pair/deny", {})):
+            status, _, _ = other.request("POST", path, form={**theirs, **extra})
+            self.assertEqual(status, 409, path)
+        self.assertEqual((self.fake.own_koreader, self.fake.own_opds, self.fake.deleted_opds), ({}, [], []))
+        self.assertEqual(self.poll(start["device_code"])[1]["error"], "authorization_pending")
+        self.assertEqual(self.finish(form)[0], 200)  # the admin still can
+        self.assertEqual(self.poll(start["device_code"])[1]["reader"]["username"], "kidtest")
+
+    # ── the shelf is chosen, never assumed ──
+
+    def test_no_shelf_is_chosen_in_advance_and_send_needs_one(self):
+        start = self.start()
+        self.sign_in()
+        (status, _, body), form = self.approve(start, kosync=True, library_sync=True)
+        self.assertEqual(status, 200, body)
+        self.assertNotIn("checked", body)
+        self.assertEqual(body.count('type="radio" name="feed"'), 3)  # two sources and "All books"
+        self.assertEqual(body.count(" required>"), 3)
+        for feed in ("", "/api/v1/opds/catalog?magicShelfId=999"):
+            status, _, body = self.finish(form, feed)
+            self.assertEqual(status, 400, feed)
+            self.assertIn("Pick what Library Sync keeps", body)
+        self.assertEqual(self.fake.koreader, {})  # nothing sent, the sync login untouched
+        self.assertEqual(self.poll(start["device_code"])[1]["error"], "authorization_pending")
+        status, _, body = self.finish(form, "/api/v1/opds/catalog?libraryId=1")
+        self.assertEqual(status, 200, body)
+        self.assertIn("Library Sync keeps: <b>[Library] Books &amp; More</b>", body)
+
+    def test_all_books_is_an_explicit_choice_and_can_be_mirrored(self):
+        start = self.start()
+        self.sign_in()
+        (status, _, body), form = self.approve(start, library_sync=True, mirror=True)
+        self.assertIn("Mirror tidies only the shelf chosen here", body)
+        status, _, body = self.finish(form, gp.ALL_BOOKS)
+        self.assertIn("Library Sync keeps: <b>All books this reader can see</b>", body)
+        ls = self.poll(start["device_code"])[1]["library_sync"]
+        self.assertEqual((ls["selected_feed"], ls["selected_feed_label"], ls["mirror_selected_sync_source"]), ("", "", True))
 
     def test_parse_sync_sources_matches_library_sync(self):
         # Library Sync's fetchSyncSources keeps the first acquisition-or-subsection link of an entry.

@@ -5,7 +5,7 @@
 # Check:  curl http://<nas-address>:30383/healthz   ->  ok
 #
 # No build: the stock Python image runs the single standard-library script, mounted read-only. The
-# service stores nothing and holds no secrets (admins sign in on its page with their own Grimmory
+# service stores nothing and holds no secrets (people sign in on its page with their own Grimmory
 # account), so it gets no volume of its own, a read-only root filesystem and no capabilities.
 services:
   grimmory-pair:

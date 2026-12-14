@@ -77,11 +77,13 @@ function LuaSettings:flush() self.flushes = self.flushes + 1 end
 function LuaSettings:close() end
 
 local UIManager = {}
-function UIManager:show(w) table.insert(world.shown, w) end
+function UIManager:show(w, refresh) table.insert(world.shown, w) world.last_refresh = refresh end
 function UIManager:close(w)
     table.insert(world.closed, w)
     if w and w.dismiss_callback then w.dismiss_callback() end
+    if w and w.onCloseWidget then w:onCloseWidget() end
 end
+function UIManager:setDirty(widget, refresh) world.dirty = refresh end
 function UIManager:scheduleIn(seconds, task) table.insert(world.scheduled, { seconds = seconds, task = task }) end
 function UIManager:unschedule(task)
     world.unscheduled = world.unscheduled + 1
@@ -95,8 +97,23 @@ local NetworkMgr = {}
 function NetworkMgr:isConnected() return world.connected end
 function NetworkMgr:willRerunWhenConnected() return false end
 
-local Device = { model = "KindleVoyage" }
+local Device = { model = "KindleVoyage", input = { group = { Any = "any key" } } }
+Device.screen = {
+    getWidth = function() return world.screen[1] end,
+    getHeight = function() return world.screen[2] end,
+}
 function Device:hasSeamlessWifiToggle() return world.seamless_wifi end
+function Device:hasKeys() return true end
+function Device:isTouchDevice() return true end
+
+-- Widgets that take their fields from new{} and give each instance its own event tables, as KOReader's do.
+local InputContainer = class()
+function InputContainer:new(o)
+    o = setmetatable(o or {}, { __index = self })
+    o.key_events, o.ges_events = {}, {}
+    if o.init then o:init() end
+    return o
+end
 
 local http = {}
 function http.request(req)
@@ -132,7 +149,13 @@ local preload = {
         function c:onShowKeyboard() end
         return c
     end)(),
-    ["ui/widget/qrmessage"] = widget("QRMessage"),
+    ["ui/widget/qrwidget"] = widget("QRWidget"),
+    ["ui/widget/container/inputcontainer"] = InputContainer,
+    ["ui/widget/container/framecontainer"] = widget("FrameContainer"),
+    ["ui/widget/container/centercontainer"] = widget("CenterContainer"),
+    ["ui/geometry"] = widget("Geom"),
+    ["ui/gesturerange"] = widget("GestureRange"),
+    ["ffi/blitbuffer"] = { COLOR_WHITE = "white" },
     ["ui/widget/container/widgetcontainer"] = class(),
     ["socket.http"] = http,
     ["socket"] = { skip = function(n, ...) return select(n + 1, ...) end },
@@ -159,6 +182,7 @@ G_reader_settings = reader_settings  -- KOReader's global
 local function reset()
     world = {
         files = {}, reader = {}, reader_flushes = 0, connected = true, seamless_wifi = true,
+        screen = { 1072, 1448 },  -- a Kindle Voyage
         shown = {}, closed = {}, scheduled = {}, unscheduled = 0, requests = {},
         respond = function() return nil, "connection refused" end,
     }
@@ -402,13 +426,61 @@ test("start: an answer from something that isn't the pairing service is reported
     eq(plugin.pending, nil) eq(#world.scheduled, 0)
 end)
 
-test("QR code: holds the address with the code; closing the pairing closes it too", function()
+test("QR code: a full-screen white view with a large code holding the address and the code", function()
     local plugin = started(newPlugin())
     last(world.shown).buttons[1][1].callback()
-    local qr = last(world.shown)
-    eq(qr.kind, "QRMessage") eq(qr.text, "http://pair.test/pair?code=MHSG-PHZF")
+    local view = last(world.shown)
+    eq(view, plugin.qr) eq(view.covers_fullscreen, true) eq(world.last_refresh, "full")
+    local frame = view[1]
+    eq(frame.kind, "FrameContainer") eq(frame.background, "white") eq(frame.bordersize, 0)
+    eq(frame[1].kind, "CenterContainer") eq(frame[1].dimen.w, 1072) eq(frame[1].dimen.h, 1448)
+    local qr = frame[1][1]
+    eq(qr.kind, "QRWidget") eq(qr.text, "http://pair.test/pair?code=MHSG-PHZF")
+    eq(qr.width, 804, "three quarters of the Voyage's width") eq(qr.height, 804) eq(qr.scale_factor, 1, "not stretched")
+    eq(view.ges_events.TapClose[1].ges, "tap") eq(view.ges_events.TapClose[1].range.w, 1072)
+    eq(view.key_events.AnyKeyPressed[1][1], "any key")
+end)
+
+test("QR code: a tap closes it and the code dialog is repainted; polling goes on", function()
+    local plugin = started(newPlugin())
+    last(world.shown).buttons[1][1].callback()
+    local view = plugin.qr
+    eq(view:onTapClose(), true)
+    eq(last(world.closed), view) eq(plugin.qr, nil) eq(world.dirty, "full")
+    if not plugin.pending then error("closing the QR code must not end the pairing") end
+    eq(#world.scheduled, 1)
+end)
+
+test("QR code: closing the pairing closes it too", function()
+    local plugin = started(newPlugin())
+    last(world.shown).buttons[1][1].callback()
     plugin:stopPairing()
     eq(plugin.qr, nil) eq(plugin.dialog, nil) eq(plugin.pending, nil)
+end)
+
+test("QR code: leaves a quiet zone of at least four modules on any screen", function()
+    for _, screen in ipairs({ { 1072, 1448 }, { 758, 1024 }, { 1236, 1648 }, { 1448, 1072 } }) do
+        local side = GrimmoryPair.qrSide(screen[1], screen[2])
+        local short = math.min(screen[1], screen[2])
+        for _, modules in ipairs({ 29, 33, 37 }) do
+            local module_px = math.floor(side / modules)  -- what QRWidget does with the size
+            local margin = (short - module_px * modules) / 2
+            if margin < 4 * module_px then
+                error(string.format("%dx%d, %d modules: margin %d px < 4 x %d px", screen[1], screen[2], modules, margin, module_px))
+            end
+            if module_px < 10 then error("modules too small to scan: " .. module_px) end
+        end
+    end
+end)
+
+test("QR code: if it can't be drawn, the code dialog stays and says so", function()
+    local plugin = started(newPlugin())
+    local real = GrimmoryPair.newQrView
+    GrimmoryPair.newQrView = function() error("no qrencode") end
+    plugin:showQr()
+    GrimmoryPair.newQrView = real
+    eq(plugin.qr, nil) has(last(world.shown).text, "Couldn't draw the QR code")
+    if not plugin.pending then error("the pairing must go on") end
 end)
 
 test("no QR button when the service sends no ready-made address", function()
@@ -491,6 +563,26 @@ test("poll: a failed confirmation changes nothing for the user", function()
     end
     plugin:poll()
     has(world.restart_text, "Paired for kidtest") has(world.restart_text, "progress sync")
+end)
+
+test("summary: names what Library Sync keeps, and shows the service's notes", function()
+    local plugin = started(newPlugin())
+    plugin.ui.anyname = librarySync()
+    local bundle = deepcopy(BUNDLE)
+    bundle.notes = { "No metadata account: only a Grimmory admin can create one." }
+    plugin:apply(bundle)
+    has(world.restart_text, "Library Sync keeps: [Magic] kidtest")
+    has(world.restart_text, "No metadata account")
+    bundle = deepcopy(BUNDLE)
+    bundle.library_sync.selected_feed, bundle.library_sync.selected_feed_label = "", ""
+    plugin:apply(bundle)
+    has(world.restart_text, "Library Sync keeps: all books this reader can see")
+    plugin.ui.anyname = nil
+    plugin:apply(deepcopy(BUNDLE))
+    if world.restart_text:find("Library Sync keeps", 1, true) then error("not set up, so no shelf line") end
+    bundle = deepcopy(BUNDLE)
+    bundle.notes = "not a list"
+    plugin:apply(bundle)  -- ignored, not an error
 end)
 
 test("summary: what couldn't be set up and what to look over are both shown", function()

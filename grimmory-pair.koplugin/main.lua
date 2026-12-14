@@ -2,8 +2,8 @@
 Pair with Grimmory: set up KOReader on this device without typing passwords on it.
 
 The device asks the pairing service for a short code and shows it (with a QR code for the phone, where
-KOReader has the widget). An admin enters the code, picks the reader, and the service creates that
-reader's logins. This plugin polls until it receives them, confirms receipt, and writes:
+KOReader can draw one). Someone enters the code on a phone: an admin for any reader, anyone else for
+themselves. The service creates that reader's logins. This plugin polls until it receives them, confirms receipt, and writes:
 
 - KOReader progress sync (kosync.koplugin settings: server, username, key, auto sync), and the
   network setting auto sync needs on a Kindle ("Action when Wi-Fi is off" = turn on);
@@ -35,7 +35,7 @@ local util = require("util")
 local _ = require("gettext")
 local T = require("ffi/util").template
 -- Not in every KOReader release; without it the code is typed, as before.
-local has_qr, QRMessage = pcall(require, "ui/widget/qrmessage")
+local has_qr = pcall(require, "ui/widget/qrwidget")
 
 local SETTING_SERVER = "grimmory_pair_server"
 -- Requests run on the UI thread, so they give up quickly (seconds without data, seconds in total):
@@ -215,6 +215,14 @@ function GrimmoryPair.applyLibrarySync(conf, instance, home_dir)
     return true
 end
 
+--- What Library Sync keeps, named as the pairing page named it.
+function GrimmoryPair.feedLabel(conf)
+    local feed = type(conf) == "table" and conf.selected_feed or ""
+    if feed == nil or feed == "" then return _("all books this reader can see") end
+    local label = conf.selected_feed_label
+    return (label and label ~= "") and label or feed
+end
+
 -- ───────────────────────────── UI ─────────────────────────────
 
 function GrimmoryPair:init()
@@ -312,14 +320,68 @@ function GrimmoryPair:startPairing()
     UIManager:scheduleIn(self.pending.interval, self.poll_task)
 end
 
+--- Side of the QR code in pixels: three quarters of the screen's shorter side. The white quarter left
+--- around it is the quiet zone a phone camera needs: at least four modules on each side for codes of 24
+--- modules or more (the pairing address with its code is 29 or more).
+function GrimmoryPair.qrSide(width, height)
+    return math.floor(math.min(width, height) * 3 / 4)
+end
+
+--- A full-screen white view with the QR code in the middle; a tap or any key closes it. Built here from
+--- QRWidget rather than with KOReader's QRMessage: QRMessage draws one pixel per module unless given a size
+--- (a speck on a 300 dpi Kindle), and its layout changes between KOReader releases.
+function GrimmoryPair.newQrView(text, on_close)
+    local Blitbuffer = require("ffi/blitbuffer")
+    local CenterContainer = require("ui/widget/container/centercontainer")
+    local FrameContainer = require("ui/widget/container/framecontainer")
+    local Geom = require("ui/geometry")
+    local GestureRange = require("ui/gesturerange")
+    local InputContainer = require("ui/widget/container/inputcontainer")
+    local QRWidget = require("ui/widget/qrwidget")
+    local Screen = Device.screen
+    local width, height = Screen:getWidth(), Screen:getHeight()
+    local side = GrimmoryPair.qrSide(width, height)
+
+    local QrView = InputContainer:extend{ covers_fullscreen = true, modal = true }
+    function QrView:init()
+        if Device:hasKeys() then
+            self.key_events.AnyKeyPressed = { { Device.input.group.Any } }
+        end
+        if Device:isTouchDevice() then
+            self.ges_events.TapClose = { GestureRange:new{
+                ges = "tap", range = Geom:new{ x = 0, y = 0, w = width, h = height } } }
+        end
+        -- scale_factor = 1: QRWidget already draws whole pixels per module at this size; without it
+        -- ImageWidget would stretch the bitmap to the box and blur the module edges.
+        self.qr_widget = QRWidget:new{ text = text, width = side, height = side, scale_factor = 1 }
+        self[1] = FrameContainer:new{
+            background = Blitbuffer.COLOR_WHITE, bordersize = 0, padding = 0, margin = 0,
+            CenterContainer:new{ dimen = Geom:new{ w = width, h = height }, self.qr_widget },
+        }
+    end
+    function QrView:onTapClose()
+        UIManager:close(self)
+        return true
+    end
+    QrView.onAnyKeyPressed = QrView.onTapClose
+    function QrView:onCloseWidget()
+        UIManager:setDirty(nil, "full")  -- repaint the code dialog underneath without ghosting
+        if on_close then on_close() end
+    end
+    return QrView:new{}
+end
+
 --- The pairing page's address with the code filled in, as a QR code. A tap closes it; polling goes on.
 function GrimmoryPair:showQr()
     if not (has_qr and self.pending and self.pending.qr_text) then return end
-    self.qr = QRMessage:new{
-        text = self.pending.qr_text,
-        dismiss_callback = function() self.qr = nil end,
-    }
-    UIManager:show(self.qr)
+    local ok, view = pcall(GrimmoryPair.newQrView, self.pending.qr_text, function() self.qr = nil end)
+    if not ok then
+        logger.warn("GrimmoryPair: QR code failed:", view)
+        UIManager:show(InfoMessage:new{ text = _("Couldn't draw the QR code. Open the address shown and type the code.") })
+        return
+    end
+    self.qr = view
+    UIManager:show(view, "full")
 end
 
 function GrimmoryPair:stopPairing(message)
@@ -409,16 +471,26 @@ function GrimmoryPair:apply(bundle)
     if bundle.opds then
         try(_("OPDS catalog"), function() return GrimmoryPair.applyOpds(bundle.opds, self.ui.opds) end)
     end
+    local library_sync_done = false
     if bundle.library_sync then
         try(_("Library Sync"), function()
-            return GrimmoryPair.applyLibrarySync(bundle.library_sync, GrimmoryPair.findLibrarySync(self.ui),
+            local ok, message = GrimmoryPair.applyLibrarySync(bundle.library_sync, GrimmoryPair.findLibrarySync(self.ui),
                 G_reader_settings:readSetting("home_dir"))
+            library_sync_done = ok and true or false
+            return ok, message
         end)
     end
     local reader = bundle.reader and (bundle.reader.name or bundle.reader.username) or "?"
     local text = T(_("Paired for %1.\n\nSet up: %2"), reader, #done > 0 and table.concat(done, ", ") or _("nothing"))
+    if library_sync_done then
+        text = text .. "\n\n" .. T(_("Library Sync keeps: %1"), GrimmoryPair.feedLabel(bundle.library_sync))
+    end
     if #skipped > 0 then
         text = text .. "\n\n" .. T(_("Not set up: %1"), table.concat(skipped, "; "))
+    end
+    -- Notes from the service (plugin 0.4.0 and later), e.g. what a reader pairing for themselves can't get.
+    for _i, note in ipairs(type(bundle.notes) == "table" and bundle.notes or {}) do
+        if type(note) == "string" then text = text .. "\n\n" .. note end
     end
     if wifi_changed then
         text = text .. "\n\n" .. _("Wi-Fi now turns on by itself when KOReader needs it (Network → Action when Wi-Fi is off). Automatic progress sync requires that.")
